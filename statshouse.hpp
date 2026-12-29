@@ -39,7 +39,7 @@
 // Use #ifdefs to include headers for various platforms here
 #ifdef _WIN32
 #include <ws2tcpip.h>
-#include <string.h> // strerror
+#include <string.h> // memcpy
 
 #define STATSHOUSE_UNLIKELY(x) (x)
 #define STATSHOUSE_LIKELY(x)   (x)
@@ -874,8 +874,6 @@ private:
 		stats.last_error.append(msg);
 		stats.last_error.append(" errno=");
 		stats.last_error.append(std::to_string(err));
-		stats.last_error.append(", ");
-		stats.last_error.append(strerror(err));
 	}
 };
 
@@ -1293,8 +1291,6 @@ private:
 		std::string e(msg);
 		e.append(" errno=");
 		e.append(std::to_string(err));
-		e.append(", ");
-		e.append(strerror(err));
 		set_last_error(std::move(e));
 	}
 	void set_last_error(std::string e) {
