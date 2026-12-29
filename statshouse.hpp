@@ -1357,7 +1357,9 @@ private:
 		}
 		const bool ok = connect_and_wait(sock, addr, len, timeout_ms);
 		const int saved_errno = errno;
-		(void)::fcntl(sock, F_SETFL, flags);
+		if (::fcntl(sock, F_SETFL, flags) < 0) {
+			return false;
+		}
 		errno = saved_errno;
 		return ok;
 	}
