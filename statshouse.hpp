@@ -39,7 +39,7 @@
 // Use #ifdefs to include headers for various platforms here
 #ifdef _WIN32
 #include <ws2tcpip.h>
-#include <string.h> // strerror
+#include <string.h> // memcpy
 
 #define STATSHOUSE_UNLIKELY(x) (x)
 #define STATSHOUSE_LIKELY(x)   (x)
@@ -50,6 +50,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -873,8 +874,6 @@ private:
 		stats.last_error.append(msg);
 		stats.last_error.append(" errno=");
 		stats.last_error.append(std::to_string(err));
-		stats.last_error.append(", ");
-		stats.last_error.append(strerror(err));
 	}
 };
 
@@ -983,10 +982,10 @@ private:
 			primary = primary_route_;
 			secondary = secondary_route_;
 		}
-		if (enqueue(*primary, payload)) {
+		if (enqueue(*primary, payload, false)) {
 			return flush_packet_result::ok;
 		}
-		if (enqueue(*secondary, payload)) {
+		if (enqueue(*secondary, payload, true)) {
 			{
 				std::lock_guard<std::mutex> lock{primary->mu};
 				primary->force_reconnect = true;
@@ -1000,9 +999,12 @@ private:
 		return flush_packet_result::would_block;
 	}
 
-	bool enqueue(worker &w, const std::vector<char> &payload) {
+	bool enqueue(worker &w, const std::vector<char> &payload, bool require_pool) {
 		std::lock_guard<std::mutex> lock{w.mu};
 		if (w.queue.size() >= tcpConnBucketCount) {
+			return false;
+		}
+		if (require_pool && w.pool.empty()) {
 			return false;
 		}
 		w.queue.push_back(payload);
@@ -1206,7 +1208,7 @@ private:
 			std::string service = std::to_string(port_);
 			if (has_explicit_targets) {
 				if (!split_host_port(endpoint, host, service)) {
-					stats.last_error = "statshouse::TransportTCP invalid endpoint=" + endpoint;
+					set_last_error("statshouse::TransportTCP invalid endpoint=" + endpoint);
 					if (end == targets.size()) {
 						break;
 					}
@@ -1217,7 +1219,11 @@ private:
 			::addrinfo *result = nullptr;
 			const int rc = ::getaddrinfo(host.c_str(), service.c_str(), &hints, &result);
 			if (rc != 0) {
-				stats.last_error = "statshouse::TransportTCP getaddrinfo() failed host=" + host + ":" + service + ", error=" + gai_strerror(rc);
+				set_last_error("statshouse::TransportTCP getaddrinfo() failed host=" + host + ":" + service + ", error=" + gai_strerror(rc));
+				if (end == targets.size()) {
+					break;
+				}
+				begin = end + 1;
 				continue;
 			}
 			for (auto *it = result; it != nullptr; it = it->ai_next) {
@@ -1236,7 +1242,7 @@ private:
 			begin = end + 1;
 		}
 		if (out.empty()) {
-			stats.last_error = "statshouse::TransportTCP resolve returned empty list host=" + host_;
+			set_last_error("statshouse::TransportTCP resolve returned empty list host=" + host_);
 			return false;
 		}
 		return true;
@@ -1282,12 +1288,14 @@ private:
 	}
 
 	void set_errno_error(int err, const char *msg) {
-		stats.last_error.clear();
-		stats.last_error.append(msg);
-		stats.last_error.append(" errno=");
-		stats.last_error.append(std::to_string(err));
-		stats.last_error.append(", ");
-		stats.last_error.append(strerror(err));
+		std::string e(msg);
+		e.append(" errno=");
+		e.append(std::to_string(err));
+		set_last_error(std::move(e));
+	}
+	void set_last_error(std::string e) {
+		std::lock_guard<mutex> lock(mu);
+		stats.last_error = std::move(e);
 	}
 	static void trim_spaces(std::string &s) {
 		size_t start = 0;
@@ -1347,36 +1355,55 @@ private:
 		if (::fcntl(sock, F_SETFL, flags | O_NONBLOCK) < 0) {
 			return false;
 		}
-		int rc = ::connect(sock, addr, len);
-		if (rc == 0) {
-			(void)::fcntl(sock, F_SETFL, flags);
+		const bool ok = connect_and_wait(sock, addr, len, timeout_ms);
+		const int saved_errno = errno;
+		if (::fcntl(sock, F_SETFL, flags) < 0) {
+			return false;
+		}
+		errno = saved_errno;
+		return ok;
+	}
+
+	static bool connect_and_wait(int sock, const sockaddr *addr, socklen_t len, int timeout_ms) {
+		if (::connect(sock, addr, len) == 0) {
 			return true;
 		}
-		if (errno != EINPROGRESS) {
-			(void)::fcntl(sock, F_SETFL, flags);
+
+		if (errno != EINPROGRESS && errno != EINTR) {
 			return false;
 		}
-		fd_set wfds;
-		FD_ZERO(&wfds);
-		FD_SET(sock, &wfds);
-		::timeval tv{};
-		tv.tv_sec = timeout_ms / 1000;
-		tv.tv_usec = (timeout_ms % 1000) * 1000;
-		rc = ::select(sock + 1, nullptr, &wfds, nullptr, &tv);
-		if (rc <= 0) {
-			(void)::fcntl(sock, F_SETFL, flags);
+		::pollfd pfd{};
+		pfd.fd = sock;
+		pfd.events = POLLOUT;
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 0);
+		for (;;) {
+			const auto left_us = std::chrono::duration_cast<std::chrono::microseconds>(deadline - std::chrono::steady_clock::now()).count();
+
+			const int wait_ms = left_us > 0 ? static_cast<int>((left_us + 999) / 1000) : 0;
+			pfd.revents = 0;
+			const int rc = ::poll(&pfd, 1, wait_ms);
+			if (rc > 0) {
+				break;
+			}
 			if (rc == 0) {
 				errno = ETIMEDOUT;
+				return false;
 			}
+			if (errno != EINTR) {
+				return false;
+			}
+			// EINTR: retry poll with the remaining time
+		}
+		if (pfd.revents & POLLNVAL) {
+			errno = EBADF;
 			return false;
 		}
+
 		int so_error = 0;
 		socklen_t so_len = sizeof(so_error);
 		if (::getsockopt(sock, SOL_SOCKET, SO_ERROR, reinterpret_cast<char *>(&so_error), &so_len) != 0) {
-			(void)::fcntl(sock, F_SETFL, flags);
 			return false;
 		}
-		(void)::fcntl(sock, F_SETFL, flags);
 		if (so_error != 0) {
 			errno = so_error;
 			return false;
